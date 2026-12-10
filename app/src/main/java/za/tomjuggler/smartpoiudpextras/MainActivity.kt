@@ -45,6 +45,7 @@ class MainActivity : ComponentActivity() {
         PoiState.load(this)
         ServerBridge.load(this)
         MagicPoi.load(this)
+        ZapNet.load(this) // 2-player Zap duel phone-to-phone link
         setContent {
             SmartPoiApp()
         }
@@ -105,7 +106,10 @@ fun AppScaffold() {
             DisposableEffect(screen) {
                 onDispose {
                     PoiState.cancelLocalSketches()  // one sketch at a time
-                    PoiState.signalStop { }
+                    // Zap duel FOLLOWER must never cut the leader's stream;
+                    // the duel screen itself stops the poi when the LEADER
+                    // leaves (see DuelZap onDispose). Everyone else: as before.
+                    if (ZapNet.role != ZapNet.Role.FOLLOWER) PoiState.signalStop { }
                 }
             }
             when (screen) {
