@@ -241,10 +241,15 @@ object PoiState {
     }
 
 
+    /** When true, sendRowTo ignores the presence set. The duel turns this on:
+     *  on flaky 2.4 GHz the TCP presence probe can wrongly mark the aux poi
+     *  offline and every duel frame to it would be silently dropped. */
+    @Volatile var presenceSkipDisabled: Boolean = false
+
     fun sendRowTo(ips: List<String>, row: ByteArray) {
         try {
             for (ip in ips) {
-                if (presenceRunning && !isPresent(ip)) continue  // skip offline POI (avoid ARP block)
+                if (!presenceSkipDisabled && presenceRunning && !isPresent(ip)) continue  // skip offline POI (avoid ARP block)
                 val packet = DatagramPacket(row, row.size, resolve(ip), UDP_PORT)
                 repeat(PoiState.packetRepeat) { socket.send(packet) }
             }
