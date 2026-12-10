@@ -22,7 +22,9 @@ import java.net.SocketTimeoutException
  * Wire protocol (UTF-8 text):
  *   ZAP_HELLO <id> <wantPoi 0|1>        heartbeat while seeking (700 ms)
  *   ZAP_TAKE  <id> <yourPoi> <leader 0|1>  assignment from the tie-break winner
- *   ZAP_SPAWN <colour 0..6>             follower -> leader tap event
+ *   ZAP_SPAWN <seq> <colour 0..6>       follower -> leader tap (reliable)
+ *   ZAP_ACK   <seq>                     leader -> follower spawn received
+ *   ZAP_HB    <id>                      heartbeat both ways while in session
  *   ZAP_STATE <snapshot>                leader -> follower preview (10/s)
  *   ZAP_RESET <id>                      follower asks leader for a fresh game
  *   ZAP_BYE   <id>                      graceful leave
@@ -39,7 +41,10 @@ import java.net.SocketTimeoutException
 object ZapNet {
     const val PORT = 2397
     private const val HELLO_MS = 700L
-    private const val STALE_MS = 4000L
+    private const val STALE_MS = 15000L
+    private const val HB_MS = 1000L
+    private const val RETRY_MS = 400L
+    private const val SPAWN_TTL_MS = 6000L
 
     enum class Role { SEEKING, LEADER, FOLLOWER }
 
@@ -49,12 +54,19 @@ object ZapNet {
     @Volatile var peerPoi: Int = -1; private set
     @Volatile var peerAlive: Boolean = false; private set
     @Volatile var active: Boolean = false; private set
+    @Volatile var startedAtMs: Long = 0L; private set
 
     private val myId: String = java.util.UUID.randomUUID().toString().take(8)
     @Volatile private var wantPoi: Int = 0
     @Volatile private var peerId: String? = null
     @Volatile private var peerAddr: InetAddress? = null
     @Volatile private var lastPeerSeenMs: Long = 0L
+    // reliable spawn channel (follower side)
+    @Volatile private var spawnSeq: Long = 0L
+    private data class PendingSpawn(val seq: Long, val colour: Int, val sentAt: Long)
+    private val pendingSpawns = java.util.concurrent.ConcurrentHashMap<Long, PendingSpawn>()
+    // leader side dedupe
+    private val seenSpawns = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
     @Volatile private var socket: DatagramSocket? = null
     private var job: Job? = null
     private var wifiLock: WifiManager.MulticastLock? = null
@@ -72,7 +84,8 @@ object ZapNet {
         stopInternal(sendBye = false)
         role = Role.SEEKING; myPoi = -1; peerPoi = -1; peerAlive = false
         peerId = null; peerAddr = null; lastPeerSeenMs = 0L
-        active = true
+        pendingSpawns.clear(); seenSpawns.clear()
+        active = true; startedAtMs = System.currentTimeMillis()
         try {
             wifiLock = (appCtx?.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
                 ?.createMulticastLock("smartpoi-zap")
@@ -94,11 +107,33 @@ object ZapNet {
         role = Role.SEEKING; peerAlive = false
     }
 
-    /** Follower -> leader tap event. */
+    /** Follower -> leader tap event, reliable: sequenced, ACKed, retried
+     *  every [RETRY_MS] until ACK or [SPAWN_TTL_MS] expiry. The 2.4 GHz hop
+     *  drops packets; a lost spawn must not silently eat a traveller. */
     fun sendSpawn(colour: Int): Boolean {
         if (role != Role.FOLLOWER) return false
-        send("ZAP_SPAWN $colour")
+        val seq = ++spawnSeq
+        pendingSpawns[seq] = PendingSpawn(seq, colour, System.currentTimeMillis())
+        send("ZAP_SPAWN $seq $colour")
         return true
+    }
+
+    private fun retryPendingSpawns(now: Long) {
+        for ((seq, p) in pendingSpawns) {
+            if (now - p.sentAt > SPAWN_TTL_MS) { pendingSpawns.remove(seq); continue }
+            if (now - p.sentAt >= RETRY_MS) {
+                pendingSpawns[seq] = p.copy(sentAt = now)
+                send("ZAP_SPAWN $seq ${p.colour}")
+            }
+        }
+    }
+
+    /** Leader side: record a spawn exactly once (dedupe), always ACK. */
+    private fun onSpawnPacket(seq: Long, colour: Int) {
+        send("ZAP_ACK $seq")
+        if (seenSpawns.add(seq)) {
+            onSpawn?.let { cb -> CoroutineScope(Dispatchers.Main).launch { cb(colour) } }
+        }
     }
 
     fun sendState(snapshot: String) { if (role == Role.LEADER) send("ZAP_STATE $snapshot") }
@@ -150,6 +185,11 @@ object ZapNet {
                 lastHello = now
                 send("ZAP_HELLO $myId $wantPoi")
             }
+            if (role != Role.SEEKING && now - lastHello >= HB_MS) {
+                lastHello = now
+                send("ZAP_HB $myId")
+            }
+            if (role == Role.FOLLOWER) retryPendingSpawns(now)
             if (role != Role.SEEKING && peerId != null && now - lastPeerSeenMs > STALE_MS) {
                 peerAlive = false; role = Role.SEEKING
                 peerId = null; peerAddr = null; peerPoi = -1; myPoi = -1
@@ -176,9 +216,22 @@ object ZapNet {
         when (verb) {
             "ZAP_SPAWN" -> {
                 if (role != Role.LEADER) return
-                val c = rest.trim().split(" ").getOrNull(0)?.toIntOrNull() ?: return
+                val t = rest.trim().split(" ")
+                val seq = t.getOrNull(0)?.toLongOrNull() ?: return
+                val c = t.getOrNull(1)?.toIntOrNull() ?: return
                 if (c !in 0..6) return
-                onSpawn?.let { cb -> CoroutineScope(Dispatchers.Main).launch { cb(c) } }
+                lastPeerSeenMs = System.currentTimeMillis()
+                onSpawnPacket(seq, c)
+            }
+            "ZAP_ACK" -> {
+                val seq = rest.trim().split(" ").getOrNull(0)?.toLongOrNull() ?: return
+                pendingSpawns.remove(seq)
+            }
+            "ZAP_HB" -> {
+                val id = rest.trim().split(" ").getOrNull(0) ?: return
+                if (id == myId) return
+                peerAddr = from; peerId = id; peerAlive = true
+                lastPeerSeenMs = System.currentTimeMillis()
             }
             "ZAP_STATE" -> {
                 if (role != Role.FOLLOWER) return
