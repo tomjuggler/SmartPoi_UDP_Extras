@@ -157,15 +157,20 @@ class ZapEngine(
         val arr = spotsArray(poiOwner)
         val n = if (poiOwner == Player.A) spotsOnA else spotsOnB
         if (n >= sizeOf(poiOwner)) return
-        arr[sizeOf(poiOwner) - 1 - n] = colour
+        arr[n] = colour  // stacks outward from handle (index 0)
         if (poiOwner == Player.A) spotsOnA++ else spotsOnB++
     }
 
-    /** Where is traveller t right now? Returns (poiOwner, cellIndex). */
+    /**
+     * Where is traveller t right now? Returns (poiOwner, cellIndex).
+     * Journey pos p: on own poi cell = p (LED1->LEDsize, idx0->size-1);
+     * then on opponent poi cell = oppSize-1-(p-ownSize)
+     * (LEDsize->LED1, idx size-1->0), stacking at idx0 (LED1/handle end).
+     */
     fun locationOf(t: Traveller): Pair<Player, Int> {
-        val own = sizeOf(t.owner)
+        val own = sizeOf(t.owner); val opp = sizeOf(t.owner.other())
         return if (t.pos < own) t.owner to t.pos
-        else t.owner.other() to (t.pos - own)
+        else t.owner.other() to (opp - 1 - (t.pos - own))
     }
 
     private fun cancelSameColour() {
@@ -226,8 +231,8 @@ class ZapEngine(
     // "owner(A/B)colourCodepos" comma-joined. Empty field = "-".
     fun snapshot(): String {
         val l = loser?.name ?: "-"
-        val sa = (0 until spotsOnA).joinToString(",") { spotsA[sizeA - 1 - it].toString() }.ifEmpty { "-" }
-        val sb = (0 until spotsOnB).joinToString(",") { spotsB[sizeB - 1 - it].toString() }.ifEmpty { "-" }
+        val sa = (0 until spotsOnA).joinToString(",") { spotsA[it].toString() }.ifEmpty { "-" }
+        val sb = (0 until spotsOnB).joinToString(",") { spotsB[it].toString() }.ifEmpty { "-" }
         val tr = travellers.joinToString(",") { "${it.owner.name}${it.colour}:${it.pos}" }.ifEmpty { "-" }
         return "$tick|$l|$sa|$sb|$tr"
     }
@@ -245,8 +250,8 @@ class ZapEngine(
             for (code in field.split(",")) {
                 val c = code.toIntOrNull() ?: continue
                 if (c !in 0..6) continue
-                val idx = sizeOf(poi) - 1 - n
-                if (idx < 0) break
+                val idx = n
+                if (idx >= sizeOf(poi)) break
                 spotsArray(poi)[idx] = c; n++
             }
             if (poi == Player.A) spotsOnA = n else spotsOnB = n
